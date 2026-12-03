@@ -2,19 +2,27 @@
 
 ## Project: AI Visual Grounding Assistant
 
-This document records examples of AI prompts used during the development of this project.
+This document records AI prompts used during development, generated implementation summaries, debugging, and code improvements.
 
-### 1. Project Planning
+### 1. Initial Project Prompt
 
-**Prompt:** Help me plan a full-stack multimodal application that supports image understanding, visual grounding, audio transcription, and streaming responses.
+**Prompt:** Help me build a full-stack multimodal application with image upload, visual grounding, audio ingestion, and real-time streaming using FastAPI and Next.js.
 
-**Purpose:** To understand the project requirements and organize the application structure.
+**Purpose:** To plan the application architecture and understand the project requirements.
+
+**Generated Output Summary:**
+
+- FastAPI backend for image analysis and audio transcription.
+- Next.js frontend for image uploads and browser audio recording.
+- AI-generated object descriptions and normalized bounding boxes.
+- Server-Sent Events (SSE) for sending analysis results.
+- Pytest tests for backend functionality.
 
 ### 2. Backend Development
 
 **Prompt:** Help me build a FastAPI backend with an endpoint for image analysis using OpenAI GPT-4o.
 
-**Purpose:** To implement image upload, image analysis, and AI-generated responses.
+**Purpose:** To implement image upload, image processing, and AI image analysis.
 
 ### 3. Visual Grounding
 
@@ -24,9 +32,9 @@ This document records examples of AI prompts used during the development of this
 
 ### 4. Streaming
 
-**Prompt:** Help me implement Server-Sent Events (SSE) in FastAPI to stream image analysis results to the frontend.
+**Prompt:** Help me implement Server-Sent Events (SSE) in FastAPI to send image analysis results to the frontend.
 
-**Purpose:** To provide streaming responses during image analysis.
+**Purpose:** To send text, bounding-box, and completion events to the frontend.
 
 ### 5. Audio Transcription
 
@@ -42,18 +50,34 @@ This document records examples of AI prompts used during the development of this
 
 ### 7. Testing
 
-**Prompt:** Help me write pytest tests for the FastAPI health endpoint and required image and audio uploads.
+**Prompt:** Help me write pytest tests for image resizing, bounding-box validation, audio preparation, and SSE formatting.
 
-**Purpose:** To test backend endpoint behavior.
+**Purpose:** To verify backend functionality and reject invalid input.
 
-### 8. Debugging
+### 8. AI Code Audit: Issue 1 — Blocking Image Processing
 
-**Prompt:** Help me troubleshoot errors in my Python FastAPI backend and Next.js frontend step by step.
+**Problem identified:**
 
-**Purpose:** To fix development issues and verify that the application runs.
+Image processing was originally called directly inside an asynchronous endpoint. CPU-intensive image processing could block the event loop and delay other requests.
 
-## AI Usage Reflection
+**Before:**
 
-AI tools were used as development assistants for planning, code examples, debugging, and testing. I reviewed and tested the implementation in my local development environment.
+```python
+image_bytes, dimensions = process_image(raw)
+```
 
-The final application supports image analysis with streamed results and browser-based audio recording followed by transcription.
+**After:**
+
+```python
+image_bytes, dimensions = await asyncio.to_thread(
+    process_image, raw
+)
+```
+
+**Improvement:**
+
+The image processing function now runs in a worker thread instead of blocking the asynchronous event loop.
+
+### 9. AI Code Audit: Issue 2 — Invalid Bounding Boxes
+
+\*\*Problem identified:
