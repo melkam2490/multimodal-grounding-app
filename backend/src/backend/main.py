@@ -10,6 +10,7 @@ import json
 import os
 from openai import OpenAI
 
+
 app = FastAPI(title="Multimodal Grounding API")
 
 app.add_middleware(
@@ -21,12 +22,29 @@ app.add_middleware(
 )
 
 
+MAX_IMAGE_SIZE = 15 * 1024 * 1024
+MAX_AUDIO_SIZE = 25 * 1024 * 1024
+
+ALLOWED_IMAGE_TYPES = ["image/jpeg", "image/png"]
+
+ALLOWED_AUDIO_TYPES = [
+    "audio/webm",
+    "audio/wav",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/ogg",
+    "audio/x-wav",
+]
+
+
 @app.get("/health")
 def health():
     return {"status": "healthy"}
 
 
 def process_image(image_bytes):
+    """Resize an image while preserving its aspect ratio."""
+
     image = Image.open(BytesIO(image_bytes))
     image.thumbnail((2048, 2048))
 
@@ -39,6 +57,52 @@ def process_image(image_bytes):
     return buffer.getvalue(), image.size
 
 
+def validate_box(box):
+    """Check that a bounding box has valid normalized coordinates."""
+
+    if not isinstance(box, dict):
+        return False
+
+    coordinates = box.get("box_2d")
+
+    if not isinstance(coordinates, list) or len(coordinates) != 4:
+        return False
+
+    if not all(
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and 0 <= value <= 1000
+        for value in coordinates
+    ):
+        return False
+
+    ymin, xmin, ymax, xmax = coordinates
+
+    return ymin <= ymax and xmin <= xmax
+
+
+def prepare_audio(audio_bytes, filename, content_type):
+    """Prepare uploaded audio for the transcription API."""
+
+    if not audio_bytes:
+        raise ValueError("Audio recording is empty.")
+
+    return (
+        filename or "recording.webm",
+        BytesIO(audio_bytes),
+        content_type,
+    )
+
+
+def format_sse_event(event, data):
+    """Format one Server-Sent Event."""
+
+    return (
+        f"event: {event}\n"
+        f"data: {json.dumps(data)}\n\n"
+    )
+
+
 @app.post("/analyze")
 async def analyze(
     image: UploadFile = File(...),
@@ -46,7 +110,7 @@ async def analyze(
         "Describe important objects and possible damage."
     )
 ):
-    if image.content_type not in ["image/jpeg", "image/png"]:
+    if image.content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(
             status_code=400,
             detail="Upload a JPG or PNG image."
@@ -54,14 +118,16 @@ async def analyze(
 
     raw = await image.read()
 
-    if len(raw) > 15 * 1024 * 1024:
+    if len(raw) > MAX_IMAGE_SIZE:
         raise HTTPException(
             status_code=413,
             detail="Image must be smaller than 15 MB."
         )
 
     try:
-        image_bytes, dimensions = process_image(raw)
+        image_bytes, dimensions = await asyncio.to_thread(
+            process_image, raw
+        )
     except Exception:
         raise HTTPException(
             status_code=400,
@@ -72,9 +138,10 @@ async def analyze(
         api_key = os.getenv("OPENAI_API_KEY")
 
         if not api_key:
-            yield "event: error\ndata: " + json.dumps(
+            yield format_sse_event(
+                "error",
                 {"message": "OPENAI_API_KEY is not configured."}
-            ) + "\n\n"
+            )
             return
 
         encoded = base64.b64encode(image_bytes).decode("utf-8")
@@ -123,24 +190,33 @@ async def analyze(
                 "Image analysis completed."
             )
 
-            yield "event: text\ndata: " + json.dumps(
+            yield format_sse_event(
+                "text",
                 {"text": explanation}
-            ) + "\n\n"
+            )
 
-            for box in result.get("boxes", []):
-                yield "event: box\ndata: " + json.dumps(box) + "\n\n"
+            boxes = result.get("boxes", [])
 
-            yield "event: done\ndata: " + json.dumps(
+            if not isinstance(boxes, list):
+                raise ValueError("Invalid boxes response.")
+
+            for box in boxes:
+                if validate_box(box):
+                    yield format_sse_event("box", box)
+
+            yield format_sse_event(
+                "done",
                 {
                     "width": dimensions[0],
                     "height": dimensions[1]
                 }
-            ) + "\n\n"
+            )
 
-        except Exception as exc:
-            yield "event: error\ndata: " + json.dumps(
-                {"message": str(exc)}
-            ) + "\n\n"
+        except Exception:
+            yield format_sse_event(
+                "error",
+                {"message": "Image analysis failed. Please try again."}
+            )
 
     return StreamingResponse(
         event_stream(),
@@ -154,16 +230,7 @@ async def analyze(
 
 @app.post("/transcribe")
 async def transcribe(audio: UploadFile = File(...)):
-    allowed_types = [
-        "audio/webm",
-        "audio/wav",
-        "audio/mpeg",
-        "audio/mp4",
-        "audio/ogg",
-        "audio/x-wav",
-    ]
-
-    if audio.content_type not in allowed_types:
+    if audio.content_type not in ALLOWED_AUDIO_TYPES:
         raise HTTPException(
             status_code=400,
             detail="Please upload a supported audio recording."
@@ -177,29 +244,31 @@ async def transcribe(audio: UploadFile = File(...)):
             detail="Audio recording is empty."
         )
 
-    if len(audio_bytes) > 25 * 1024 * 1024:
+    if len(audio_bytes) > MAX_AUDIO_SIZE:
         raise HTTPException(
             status_code=413,
             detail="Audio must be smaller than 25 MB."
         )
 
     try:
+        audio_file = prepare_audio(
+            audio_bytes,
+            audio.filename,
+            audio.content_type
+        )
+
         client = OpenAI()
 
         result = await asyncio.to_thread(
             client.audio.transcriptions.create,
             model="whisper-1",
-            file=(
-                audio.filename or "recording.webm",
-                BytesIO(audio_bytes),
-                audio.content_type,
-            ),
+            file=audio_file,
         )
 
         return {"transcription": result.text}
 
-    except Exception as exc:
+    except Exception:
         raise HTTPException(
             status_code=500,
-            detail=str(exc)
+            detail="Audio transcription failed. Please try again."
         )
